@@ -1,0 +1,16 @@
+spring:
+  autoconfigure:
+    exclude: []
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:postgres}:${DB_PORT:5432}/${DB_NAME:cogniatlas}
+    driver-class-name: org.postgresql.Driver
+    username: ${DB_USER:cogniatlas}
+    password: ${DB_PASSWORD:cogniatlas_secret}
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: ${REDIS_PORT:6379}
+      timeout: 2000ms
+  flyway:
+    enabled: true
+    locations: classpath:db/migration

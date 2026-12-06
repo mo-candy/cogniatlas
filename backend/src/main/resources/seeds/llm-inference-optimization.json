@@ -1,0 +1,630 @@
+{
+  "topic": "LLM 推理优化",
+  "slug": "llm-inference-optimization",
+  "duration_weeks": 2,
+  "target_level": "intermediate",
+  "created_at": "2026-11-23",
+  "description": "把大模型部署侧的推理优化拆成 4 大支柱、18 个知识点，按依赖顺序解锁。目标不是读完论文，而是能在真实项目里判断瓶颈、选对手段、量化收益。",
+  "groups": [
+    { "id": "P1", "name": "内存与 KV Cache", "color": "#7dd3fc" },
+    { "id": "P2", "name": "量化", "color": "#c4b5fd" },
+    { "id": "P3", "name": "计算图与稀疏化", "color": "#fca5a5" },
+    { "id": "P4", "name": "系统与调度", "color": "#86efac" }
+  ],
+  "nodes": [
+    {
+      "id": "n01",
+      "group": "P1",
+      "title": "Transformer 前向推理的显存构成",
+      "parents": [],
+      "difficulty": 1,
+      "summary": "一次前向的显存由四块构成：模型权重、激活值、KV Cache、临时缓冲。权重是静态的（bf16 下 ≈ 参数量 × 2 字节），激活随 batch 和序列长度线性变化，KV Cache 才是自回归解码的显存大头。理解这个占比，才知道优化应该打在哪。",
+      "key_terms": ["weight memory", "activation memory", "KV cache", "arithmetic intensity"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "把 7B 模型用 bf16 加载，权重占多少 GB？KV Cache 什么时候会显著超过权重？",
+          "answer_keywords": ["14", "长序列", "大 batch", "解码"],
+          "reference": "7B × 2 bytes ≈ 14 GB。当序列长度 × batch × 层数 × 头维度 让 KV 超过 14 GB 时——典型场景 32K 上下文、batch 32、Llama-7B 级模型，KV 可到 60+ GB。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "给定 Llama-2-13B、seq=4096、batch=8，估算 KV Cache 显存（GQA 前先按 MHA 算）。",
+          "answer_keywords": ["GB", "layer", "head"],
+          "reference": "2 × layers × heads × head_dim × seq × batch × bytes = 2 × 40 × 40 × 128 × 4096 × 8 × 2 ≈ 6.7 GB。乘 2 是 K 和 V。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么预填充阶段的显存曲线与解码阶段不一样？",
+          "answer_keywords": ["并行", "激活", "自回归"],
+          "reference": "Prefill 一次算完整个 prompt，激活瞬时峰值大但 KV 是批量写入；Decode 每步只算 1 token，激活小但 KV 逐步累加。瓶颈从算力受限切到内存带宽受限。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary + key_terms" },
+        { "kind": "link", "url": "https://huggingface.co/learn/llm-course/chapter1/4", "title": "HuggingFace LLM Course — Inference Scaling" },
+        { "kind": "link", "url": "https://llm.mcm.jp/", "title": "McMillan 的显存估算计算器" }
+      ]
+    },
+    {
+      "id": "n02",
+      "group": "P1",
+      "title": "KV Cache 原理与显存膨胀",
+      "parents": ["n01"],
+      "difficulty": 2,
+      "summary": "自回归解码每步都要用历史 K/V；不缓存则每 token 重算 O(n²) 注意力，缓存则显存 O(n) 增长。膨胀速度 = 2 × layers × kv_heads × head_dim × dtype bytes / token。所有 KV 侧优化都围绕这条式子。",
+      "key_terms": ["KV cache growth", "ring buffer", "offload to CPU"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "写出每 token 的 KV Cache 字节数公式，标出每一项。",
+          "answer_keywords": ["layers", "kv_heads", "head_dim", "dtype"],
+          "reference": "bytes/token = 2 × num_layers × num_kv_heads × head_dim × dtype_size。乘 2 是 K 与 V 两份。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "Llama-3-8B 用 GQA（kv_heads=8, head_dim=128, 32 层），fp16，128K 上下文的 KV 多大？",
+          "answer_keywords": ["GB", "16"],
+          "reference": "每 token = 2×32×8×128×2 = 131072 B ≈ 128 KB。× 131072 token ≈ 16 GB。比权重还大。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么把 KV Cache offload 到 CPU 内存常常不划算？",
+          "answer_keywords": ["PCIe", "带宽", "每步"],
+          "reference": "解码每步都要访问整段 KV；PCIe 带宽 ≪ HBM，offload 让内存墙从 HBM 换到 PCIe，延迟爆炸。除非用分页 + 局部性 prefetch 才勉强救。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节公式速查", "hint": "把公式和典型值记牢" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2309.06180", "title": "Efficient Memory Management for LLM Serving (PagedAttention 论文)" }
+      ]
+    },
+    {
+      "id": "n03",
+      "group": "P1",
+      "title": "MQA / GQA：共享 KV 头",
+      "parents": ["n02"],
+      "difficulty": 2,
+      "summary": "Multi-Query Attention 让所有 Q 头共享一份 K/V，KV 头 = 1；Grouped-Query Attention 折中：几个 Q 头共用一组 KV。收益是 KV 显存和带宽按 KV 头数等比下降，代价是质量略降，一般通过微调或从 MHA 蒸馏回来。",
+      "key_terms": ["MHA", "MQA", "GQA", "knowledge distillation of heads"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "MQA 和 GQA 分别在什么维度上做取舍？",
+          "answer_keywords": ["KV 头", "质量"],
+          "reference": "都减少 KV 头数换显存/带宽。MQA 极端（1 个），质量损失明显；GQA 分组（如 8 组），折中。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "Llama-2-70B 用 GQA（64 Q 头 / 8 KV 头），相对 MHA KV 少了多少倍？",
+          "answer_keywords": ["8", "倍"],
+          "reference": "MHA 时 KV 头 = 64，GQA 时 = 8，KV 减 8×。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 GQA 通常是从 MHA checkpoint 微调出来的、而不是直接训练？",
+          "answer_keywords": ["稳定", "收敛", "蒸馏"],
+          "reference": "直接训 GQA 收敛慢、需要更多数据；从 MHA 微调（蒸馏式）几十 B token 就能补回质量。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：MHA / MQA / GQA" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2305.13245", "title": "GQA: Training Generalized Multi-Query Transformer" },
+        { "kind": "link", "url": "https://arxiv.org/abs/1911.02150", "title": "MQA: Fast Transformer Decoding — One Write-Head is All You Need" }
+      ]
+    },
+    {
+      "id": "n04",
+      "group": "P1",
+      "title": "PagedAttention：把 KV 交给操作系统式管理",
+      "parents": ["n02"],
+      "difficulty": 3,
+      "summary": "vLLM 提出：把 KV Cache 切成固定大小的 block（如 16 token/block），用块表映射逻辑序列到物理块，避免预留连续显存导致的碎片。顺带支持 copy-on-write 的并行采样共享、跨请求前缀复用。",
+      "key_terms": ["block table", "copy-on-write", "prefix sharing"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "PagedAttention 主要解决了什么浪费？",
+          "answer_keywords": ["碎片", "预留", "连续"],
+          "reference": "传统实现按 max_len 预留连续显存，实际长度参差 → 内部碎片 + 外部碎片。分页让物理块按需分配，接近 0 浪费。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "同一 prompt 派生 8 个采样，PagedAttention 如何省显存？",
+          "answer_keywords": ["COW", "共享", "复制"],
+          "reference": "prefill 后的 KV 块共享引用，只有各分支写入新 token 时才 COW，节省 8× 前缀部分。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "PagedAttention 会不会有性能开销？什么场景下不明显？",
+          "answer_keywords": ["块表", "间接寻址", "batch 小"],
+          "reference": "多一层间接寻址，kernel 略复杂；在小 batch / 短序列下收益被抵消，反而不如连续 buffer。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：block table / copy-on-write / prefix sharing" },
+        { "kind": "link", "url": "https://vllm.readthedocs.io/", "title": "vLLM 文档" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2309.06180", "title": "PagedAttention 原论文" }
+      ]
+    },
+    {
+      "id": "n05",
+      "group": "P2",
+      "title": "权重量化的直觉：INT8/INT4",
+      "parents": [],
+      "difficulty": 1,
+      "summary": "把 W∈fp16 存成 INT8 或 INT4，配合 scale/zero-point 还原。收益：显存 2–4× 缩减，访存带宽等比减少；解码是内存受限场景，量化几乎线性提吞吐。代价：精度损失、需要校准。",
+      "key_terms": ["affine quantization", "symmetric vs asymmetric", "group-wise scale"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "对称量化与非对称量化什么时候各更好？",
+          "answer_keywords": ["0", "偏移", "激活"],
+          "reference": "权重零附近对称分布 → 对称。激活常不对称（ReLU 后 ≥0）→ 非对称带 zero-point 更省位。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "70B bf16 权重 140 GB，INT4 group=128 大致多少 GB？",
+          "answer_keywords": ["40", "scale"],
+          "reference": "4-bit 权重 ≈ 35 GB，每组 scale/zero 每 128 元素加 fp16 → 约 +2-3%，总约 36 GB。常报 40 GB 上下。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 W8A8 有时不如 W8A16 稳？",
+          "answer_keywords": ["激活量化", "离群"],
+          "reference": "激活量化受 outlier 干扰大，尤其 LayerNorm 前后；把激活留 fp16 避开这个坑，代价是算力没省。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：affine quantization / symmetric vs asymmetric / group-wise scale" },
+        { "kind": "link", "url": "https://github.com/ggerganov/llama.cpp", "title": "llama.cpp — GGUF 量化家族" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2211.05102", "title": "LLM.int8() — 离群点分解" }
+      ]
+    },
+    {
+      "id": "n06",
+      "group": "P2",
+      "title": "per-channel vs per-group 粒度",
+      "parents": ["n05"],
+      "difficulty": 2,
+      "summary": "量化粒度决定 scale 数量。per-tensor 粗、快、差；per-channel（每输出列一个）主流；per-group 把行再切小段（128 / 64），进一步降误差但反量化 kernel 更复杂。经验：INT4 一定要 group。",
+      "key_terms": ["quantization granularity", "dequant kernel"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么 INT4 一般至少配 per-group？",
+          "answer_keywords": ["动态范围", "误差"],
+          "reference": "4 bit 只能表 16 级，权重的局部动态范围差异大；整 tensor/整 channel 一个 scale 让量化 MSE 飙升。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "group=128 相比 group=64，scale 存储少多少？",
+          "answer_keywords": ["一半", "粒度"],
+          "reference": "scale 数量减半，存储降 2×；但精度略差，通常 g=128 是性价比甜点。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 group=32 反而常常没赚？",
+          "answer_keywords": ["kernel", "反量化开销", "访存"],
+          "reference": "scale 与 zero-point 元数据访存变多，反量化循环碎；收益被 kernel 复杂度吃回去。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：quantization granularity / dequant kernel" },
+        { "kind": "link", "url": "https://github.com/AutoGPTQ/AutoGPTQ", "title": "AutoGPTQ — 粒度选项对照" }
+      ]
+    },
+    {
+      "id": "n07",
+      "group": "P2",
+      "title": "AWQ：激活感知的权重量化",
+      "parents": ["n06"],
+      "difficulty": 3,
+      "summary": "观察：约 1% 的关键权重承载了大模型的主要信息，判据不是权重自身幅值，而是其对应激活的幅值。AWQ 对每个通道求一个 scale s_j 让关键权重被“放大”、避免量化噪声，纯逐通道最优搜索、无需反向传播。",
+      "key_terms": ["activation-aware", "per-channel scaling", "grid search on scale"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "AWQ 为什么看激活不看权重幅值？",
+          "answer_keywords": ["信息", "敏感", "关键通道"],
+          "reference": "决定量化误差对输出影响的，是权重扰动 × 激活幅值。激活大的通道，权重就是关键通道。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "AWQ 校准需要多少条样本？它需要反向传播吗？",
+          "answer_keywords": ["几十", "不"],
+          "reference": "通常 ~几十到几百条即可，做逐通道 scale 网格搜索、闭式解，不做梯度下降。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "AWQ 与 GPTQ 各自的强项？",
+          "answer_keywords": ["通用性", "速度"],
+          "reference": "AWQ 简单稳定、无需 Hessian、跨模型迁移好；GPTQ 精度上限常更高（尤其 INT3），但校准更复杂。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：activation-aware / per-channel scaling / grid search on scale" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2306.00978", "title": "AWQ: Activation-aware Weight Quantization" },
+        { "kind": "link", "url": "https://github.com/mit-han-lab/llm-awq", "title": "mit-han-lab/llm-awq" }
+      ]
+    },
+    {
+      "id": "n08",
+      "group": "P2",
+      "title": "GPTQ：二阶信息补偿",
+      "parents": ["n06"],
+      "difficulty": 3,
+      "summary": "把量化看成逐列最小化 ‖WX − ŴX‖² 的贪心过程，用 Hessian 逆（Cholesky 预计算）把当前列的误差分摊给后面未量化列。一次列扫描完成，无需迭代训练。是 INT3/INT4 精度标杆。",
+      "key_terms": ["OBQ", "Cholesky", "Hessian inverse"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "GPTQ 里的 Hessian 具体是什么？",
+          "answer_keywords": ["XX^T", "校准数据", "层输入"],
+          "reference": "该层输入 X 的 XX^T（约等于二阶损失的 Hessian），描述通道相关性。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "为什么 Cholesky 分解要在量化前一次性算好？",
+          "answer_keywords": ["顺序", "更新", "逆"],
+          "reference": "GPTQ 逐列贪心依赖当前 Hessian 逆的一行；预分解让每步 O(1) 拿到更新量，避免 O(n³) 反复求逆。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "GPTQ 结果为什么常依赖校准集？",
+          "answer_keywords": ["域外", "分布", "过拟合"],
+          "reference": "Hessian 来自校准 X；分布外泛化差。经验：混合多域几百条更稳。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：OBQ / Cholesky / Hessian inverse" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2210.17323", "title": "GPTQ: Accurate Post-Training Quantization" },
+        { "kind": "link", "url": "https://github.com/IST-DASLab/gptq", "title": "IST-DASLab/gptq 原仓库" }
+      ]
+    },
+    {
+      "id": "n09",
+      "group": "P2",
+      "title": "KV Cache 量化与离群点",
+      "parents": ["n02", "n05"],
+      "difficulty": 3,
+      "summary": "K 侧每通道有稳定的 outlier（某些维度幅值极大），V 侧相对温和。KIVI / KVQuant 等：K 按 channel 量化、V 按 token 量化，都保留最近窗口（如前几个 token）在 fp16 兜底。收益：长上下文 KV 显存降 2–4×。",
+      "key_terms": ["KIVI", "KVQuant", "window fallback"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么 K 量化要 per-channel？",
+          "answer_keywords": ["离群", "通道固定", "分布"],
+          "reference": "K 投影后存在稳定按通道出现的 outlier，per-token 一个 scale 会把 outlier 抹平丢信息。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "如果只量化 K 到 INT2、V 保留 fp16，长上下文省多少？",
+          "answer_keywords": ["接近", "一半"],
+          "reference": "V 未动，K 从 fp16 到 INT2 减 8×；总 KV 大约省 44%（1/2 × 7/8）。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么很多 KV 量化方案留最后 window 不量化？",
+          "answer_keywords": ["局部", "敏感", "首因"],
+          "reference": "最近 token 对下一个输出影响最大，且尚未稳定；先 fp16 存，滚动窗口出去后再量化。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：KIVI / KVQuant / window fallback" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2402.02750", "title": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache" }
+      ]
+    },
+    {
+      "id": "n10",
+      "group": "P3",
+      "title": "FlashAttention：分块 + 在线 softmax",
+      "parents": [],
+      "difficulty": 2,
+      "summary": "标准注意力要写出 N×N 的注意力矩阵，HBM 往返是瓶颈。FlashAttention 把 Q/K/V 分块，在线维护 softmax 的 running max/sum，让注意力矩阵永远不落 HBM。收益不是 FLOPs 减少而是 I/O 减少。",
+      "key_terms": ["tiling", "online softmax", "recompute forward", "IO-awareness"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "FlashAttention 加速的本质是什么？",
+          "answer_keywords": ["访存", "HBM"],
+          "reference": "把注意力从 memory-bound 转到 compute-bound，跳过 N² 中间矩阵的 HBM 读写。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "为什么反向时要做重算（recompute）？",
+          "answer_keywords": ["存不下", "logsumexp", "省显存"],
+          "reference": "不落 N² 注意力矩阵，反向只保存 O 和 per-row logsumexp 重算梯度，用 FLOPs 换显存和带宽。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 FlashAttention 不减少理论 FLOPs？",
+          "answer_keywords": ["数学等价", "同一", "结果"],
+          "reference": "计算图完全等价，只是重排循环和避免物化中间量。总乘加次数不变。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：tiling / online softmax / recompute forward" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2205.14135", "title": "FlashAttention: Fast and Memory-Efficient Exact Attention" },
+        { "kind": "link", "url": "https://crfm.stanford.edu/2023/10/17/flash2.html", "title": "FlashAttention-2 博客" }
+      ]
+    },
+    {
+      "id": "n11",
+      "group": "P3",
+      "title": "稀疏注意力：Longformer / BigBird / StreamingLLM",
+      "parents": ["n10"],
+      "difficulty": 3,
+      "summary": "把每个 query 可见的 key 从全序列 → 局部窗口 + 若干全局 token + 滑窗 attention sink。理论保证某些任务表达力不丢。工程上牺牲了部分召回精度，但对超长上下文吞吐提升明显。",
+      "key_terms": ["local window", "global tokens", "attention sink"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "attention sink 是什么？",
+          "answer_keywords": ["开头", "softmax", "吸收"],
+          "reference": "序列前几个 token（尤其 BOS）在 softmax 中吸收大量注意力权重，删掉它们会让数值崩；必须保留。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "StreamingLLM 保留哪两类 token 让 KV 尺寸恒定？",
+          "answer_keywords": ["sink", "滑窗"],
+          "reference": "前几个 sink token + 最近 W 大小的滑动窗口。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么稀疏注意力做 needle-in-haystack 常翻车？",
+          "answer_keywords": ["长距离", "召回", "跳过"],
+          "reference": "窗口外的关键 token 被 skip，检索类任务精度掉。全局 token 只兜住语义热点，兜不住稀疏证据。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：local window / global tokens / attention sink" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2004.05150", "title": "Longformer" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2309.17453", "title": "Efficient Streaming Language Models with Attention Sinks" }
+      ]
+    },
+    {
+      "id": "n12",
+      "group": "P3",
+      "title": "MoE：专家路由与负载均衡",
+      "parents": ["n01"],
+      "difficulty": 3,
+      "summary": "把 FFN 复制成 E 份，每 token 由 router 选 top-k 个专家。参数量↑但激活 FLOPs 近似不变，训练便宜推理更省算力。挑战：路由崩塌、专家负载不均、All-to-All 通信开销。",
+      "key_terms": ["top-k routing", "aux loss", "capacity factor", "expert parallelism"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么 MoE 需要 capacity factor？",
+          "answer_keywords": ["负载", "溢出", "固定"],
+          "reference": "让每个专家接收固定上限 token，防止某专家吃太多拖慢同步；多余 token 被丢弃或走共享专家。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "top-k=2、E=8、batch tokens=4096，激活参数量近似不变——比稠密 FFN 参数大多少倍？",
+          "answer_keywords": ["8", "激活只", "2"],
+          "reference": "总参数 8×，激活参数 2/8 = 25% × 8 = 2× 稠密 FFN（近似）。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 MoE 推理的 batch-size 敏感度比训练更高？",
+          "answer_keywords": ["稀疏", "通信", "负载"],
+          "reference": "小 batch 时专家调用不均，All-to-All 空包多；训练大 batch 天然均衡。部署侧必须重设计。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：top-k routing / aux loss / capacity factor" },
+        { "kind": "link", "url": "https://arxiv.org/abs/1701.06538", "title": "Shazeer — Outrageously Large NN (Sparsely-Gated MoE)" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2401.04088", "title": "Mixtral of Experts" }
+      ]
+    },
+    {
+      "id": "n13",
+      "group": "P3",
+      "title": "Speculative Decoding：小模型起草、大模型验证",
+      "parents": [],
+      "difficulty": 2,
+      "summary": "Draft 模型一次生成 γ 个候选，Target 模型用一次前向并行校验；接受前缀 + 修正，剩余继续。数学上分布等价，实测 2–3× 加速（取决于接受率 γ）。",
+      "key_terms": ["draft model", "rejection sampling", "Medusa", "EAGLE"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么 Speculative Decoding 是无损的？",
+          "answer_keywords": ["拒绝采样", "分布一致"],
+          "reference": "接受/拒绝规则保证输出分布严格等于 Target 模型；不是近似。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "接受率 α=0.8、γ=4，期望每轮产出多少 token？",
+          "answer_keywords": ["约", "3"],
+          "reference": "E[tokens] ≈ (1 − α^(γ+1)) / (1 − α) ≈ (1 − 0.8^5)/0.2 ≈ 3.37。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "什么场景下 Speculative 收益接近 0？",
+          "answer_keywords": ["大 batch", "算力饱和"],
+          "reference": "大 batch 已经把 GPU 打满，验证一步的算力余量小，speculative 只是多做无用 draft。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：draft model / rejection sampling / Medusa" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2211.17192", "title": "Fast Inference from Transformers via Speculative Decoding" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2302.01318", "title": "Accelerating LLM Decoding with Multi-Draft" }
+      ]
+    },
+    {
+      "id": "n14",
+      "group": "P4",
+      "title": "Continuous Batching：请求级调度",
+      "parents": [],
+      "difficulty": 2,
+      "summary": "静态 batch 要等最长的完成；continuous batching 每步检查已完成的序列立刻退出、队列中新的立刻插入。GPU 利用率从 30% 拉到 80%+。是所有现代推理服务（vLLM、TGI、TensorRT-LLM）的地基。",
+      "key_terms": ["iteration-level scheduling", "admission control", "preemption"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么静态 batch 会浪费 GPU？",
+          "answer_keywords": ["等待", "完成", "空槽"],
+          "reference": "batch 内所有序列要一起结束；早完成的空转，新的等下一批。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "请求长度分布偏斜（10 短 1 长）时，continuous 比 static 强多少？",
+          "answer_keywords": ["吞吐", "数倍"],
+          "reference": "static 被最长拖住；continuous 让 10 个短的先跑完填新，吞吐可 3–8×。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 continuous batching 必须配合抢占/重算？",
+          "answer_keywords": ["显存", "OOM", "换出"],
+          "reference": "新请求进来可能撑爆显存；抢占把老请求 KV 换出/丢弃，让高优先级先跑。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：iteration-level scheduling / admission control / preemption" },
+        { "kind": "link", "url": "https://www.anyscale.com/blog/continuous-batching-llm-inference", "title": "Anyscale — Continuous Batching 详解" }
+      ]
+    },
+    {
+      "id": "n15",
+      "group": "P4",
+      "title": "Prefill/Decode 分离部署 (Disaggregation)",
+      "parents": ["n14", "n02"],
+      "difficulty": 3,
+      "summary": "Prefill 是 compute-bound，Decode 是 memory-bound。混部会互相干扰（P 抢 D 的显存带宽）。分离部署让两种阶段跑在不同 GPU/池子里，KV 走高速网络传递。收益：TTFT、TPOT 各自可优化。",
+      "key_terms": ["prefill pool", "decode pool", "KV transfer"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "为什么要拆开 P 和 D？",
+          "answer_keywords": ["瓶颈不同", "互扰"],
+          "reference": "P 算力受限、D 访存受限；同卡会互相抢资源、SLA 也定不下来。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "拆开之后 KV 怎么从 P 传到 D？",
+          "answer_keywords": ["NVLink", "RDMA", "分段"],
+          "reference": "通常走 NVLink 或 RDMA 高速互联；也可用 CUDA IPC、显存拷贝。按 layer 流水化传，边算边发。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "P/D 分离的最大风险？",
+          "answer_keywords": ["带宽", "跨节点", "延迟"],
+          "reference": "跨节点时 KV 传输带宽是瓶颈；短 prompt / 小 KV 时反而增加调度复杂度收益不划算。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：prefill pool / decode pool / KV transfer" },
+        { "kind": "link", "url": "https://arxiv.org/abs/2401.11726", "title": "DistServe: Disaggregating Prefill and Decoding" }
+      ]
+    },
+    {
+      "id": "n16",
+      "group": "P4",
+      "title": "Chunked Prefill 与 SLA",
+      "parents": ["n14"],
+      "difficulty": 2,
+      "summary": "长 prompt 一次 prefill 会阻塞其它 decode 步骤（TTFT 好但 TBT 崩）。把 prefill 切成固定 token 预算块，与 decode 交替调度，让每个 decode step 的间隔稳定 → 满足 TBT（time-between-token）SLA。",
+      "key_terms": ["token budget", "TBT", "SLO"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "Chunked prefill 主要保护哪个指标？",
+          "answer_keywords": ["TBT", "TPOT", "尾延迟"],
+          "reference": "保护 decode 阶段的 TBT / TPOT，防止大 prefill 独占一步。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "chunk=512 与 chunk=2048，对 TTFT 与 TBT 分别什么影响？",
+          "answer_keywords": ["小 chunk", "TBT 稳", "TTFT 长"],
+          "reference": "小 chunk → TBT 更稳但 prefill 分多步、TTFT 略涨；大 chunk → 反之。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么短 prompt 场景 chunked prefill 可能反而亏？",
+          "answer_keywords": ["调度开销", "多步"],
+          "reference": "本可以一次算完，切块只带来额外 kernel launch 与调度成本。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：token budget / TBT / SLO" },
+        { "kind": "link", "url": "https://docs.vllm.ai/en/latest/features/chunked_prefill.html", "title": "vLLM Chunked Prefill 文档" }
+      ]
+    },
+    {
+      "id": "n17",
+      "group": "P4",
+      "title": "前缀缓存 / Prompt Caching",
+      "parents": ["n02", "n14"],
+      "difficulty": 2,
+      "summary": "把公共 system prompt / few-shot 前缀的 KV 常驻 GPU，新请求命中前缀时直接跳过 prefill。命中率与提示设计强相关；管理要处理 evict、hash、版本一致性。",
+      "key_terms": ["prefix hash", "LRU eviction", "cache-aware routing"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "前缀缓存为什么按 block 哈希？",
+          "answer_keywords": ["对齐", "PagedAttention", "粒度"],
+          "reference": "和分页块粒度一致，避免整序列哈希冲突；命中即可复用同一段物理块。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "system prompt 3K，每请求平均生成 500 token，命中率 60%，省多少 prefill？",
+          "answer_keywords": ["60%", "prefill 大头"],
+          "reference": "省掉 3K × 60% 的 prefill；由于 prefill 通常占 FLOPs 70%+，端到端可省约 40%+ 的算力。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么 cache-aware routing 在多副本部署里重要？",
+          "answer_keywords": ["亲和", "命中", "路由"],
+          "reference": "如果负载均衡随机分副本，同一前缀会散在多个 GPU 上、命中率下降。按前缀一致性哈希更省。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：prefix hash / LRU eviction / cache-aware routing" },
+        { "kind": "link", "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html", "title": "vLLM Automatic Prefix Caching" }
+      ]
+    },
+    {
+      "id": "n18",
+      "group": "P4",
+      "title": "端到端延迟拆解：TTFT / TBT / TPOT",
+      "parents": [],
+      "difficulty": 1,
+      "summary": "TTFT（Time-To-First-Token）= prefill 完成到第一个输出，决定用户“打字感”；TBT（Time-Between-Tokens）= 后续每 token 间隔，决定流畅度；TPOT（Time-Per-Output-Token）= 平均。三者分别对应算力、访存、调度三个瓶颈。",
+      "key_terms": ["TTFT", "TBT", "TPOT", "p99"],
+      "questions": [
+        {
+          "kind": "recall",
+          "prompt": "TTFT 主要由什么决定？TBT 呢？",
+          "answer_keywords": ["prefill", "decode", "访存"],
+          "reference": "TTFT ≈ prefill 时间（算力受限、prompt 长度决定）；TBT ≈ 单步 decode（访存受限、batch 与 KV 大小决定）。"
+        },
+        {
+          "kind": "apply",
+          "prompt": "长上下文 RAG 应用（prompt 8K，输出 500），最应该优化哪一段？",
+          "answer_keywords": ["TTFT", "prefill"],
+          "reference": "prefill 主导 → TTFT。手段：chunked prefill、prefix cache、prompt 压缩、并行 prefill。"
+        },
+        {
+          "kind": "counter",
+          "prompt": "为什么单看平均 TTFT 会骗人？",
+          "answer_keywords": ["p99", "排队", "抢占"],
+          "reference": "调度排队与抢占导致 p99 显著大于均值；用户体感来自尾部。必须报分位数。"
+        }
+      ],
+      "materials": [
+        { "kind": "internal", "title": "本节点摘要", "hint": "读上方 summary，合上屏幕复述：TTFT / TBT / TPOT" },
+        { "kind": "link", "url": "https://www.anyscale.com/blog/llm-inference-architecture", "title": "Anyscale — LLM Inference Architecture" }
+      ]
+    }
+  ],
+  "unlock_order_hint": [
+    ["n01", "n05", "n10", "n13", "n14", "n18"],
+    ["n02", "n06", "n11", "n16", "n12"],
+    ["n03", "n04", "n07", "n08", "n15", "n17"],
+    ["n09"]
+  ],
+  "milestones": [
+    { "week": 1, "goal": "P1 全通、P2 到 n07、P3 到 n11、P4 到 n16", "deliverable": "能估算任意模型的显存曲线并说出优化路径" },
+    { "week": 2, "goal": "剩余全通", "deliverable": "给定一个业务场景，能写出 3 页方案：瓶颈定位 + 手段 + 预期收益 + 风险" }
+  ]
+}
