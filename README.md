@@ -1,14 +1,16 @@
-# CogniAtlas v2.1 · 元学习 AI Agent 引擎
+# CogniAtlas v2.2 · 元学习 AI Agent 引擎（含 MCP 2025-03-26 工具总线）
 
 [![CI](https://github.com/mo-candy/cogniatlas/actions/workflows/ci.yml/badge.svg)](https://github.com/mo-candy/cogniatlas/actions/workflows/ci.yml)
 ![Java 21](https://img.shields.io/badge/Java-21-007396?logo=openjdk&logoColor=white)
 ![Spring Boot 3.5](https://img.shields.io/badge/Spring%20Boot-3.5.7-6DB33F?logo=springboot&logoColor=white)
 ![React 18 + TS](https://img.shields.io/badge/React%2018-TypeScript-3178C6?logo=react&logoColor=white)
-![Tests 19/19 Passing](https://img.shields.io/badge/JUnit%205%20%2B%20Concurrency-19%2F19%20Passing-22c55e)
+![Tests 22/22 Passing](https://img.shields.io/badge/JUnit%205%20%2B%20MCP%20%2B%20Concurrency-22%2F22%20Passing-22c55e)
+[![MCP 2025-03-26](https://img.shields.io/badge/MCP-2025--03--26%20Server-A875FF)](#2-ai-agent-可靠性工程mcp-总线与评测闭环)
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-cogniatlas--21.pages.dev-38bdf8)](https://cogniatlas-21.pages.dev)
 
-> **Java Spring Boot 3.5 + ReAct Function Calling Agent + Hybrid RAG (BM25 + RRF) + Redis Lua 分布式限流 + React/TypeScript 交互式认知星图**  
-> 在线体验（免配 Key 静态演示 / 支持浏览器直连 DeepSeek）：**https://cogniatlas-21.pages.dev**
+> **Java Spring Boot 3.5 + ReAct Function Calling Agent + Hybrid RAG (BM25 + RRF) + Streamable HTTP MCP 2025-03-26 Server (`/api/mcp`) + Redis Lua 分布式限流 + 本地离线 `llama.cpp (Qwen3.6)` 免 Key 支持 + React/TypeScript 交互式认知星图**  
+> 在线体验（免配 Key 静态演示 / 支持浏览器直连 DeepSeek）：**https://cogniatlas-21.pages.dev**  
+> 跨项目协同：可直接通过 `/api/mcp` 挂载进 [**RoundTable Studio**](https://github.com/mo-candy/roundtable-studio) 多模型圆桌进行实时 Hybrid RAG 检索与出题。
 
 ![CogniAtlas v2.1 交互式认知星图实机截图](docs/screenshots/atlas-v2.1.png)
 
@@ -20,10 +22,11 @@
 - **舱壁隔离与异步编排状态机**：自定义有界线程池（`AsyncConfig`）+ 持久化状态机（`agent_runs` / `agent_steps`：`QUEUED → CHUNKING → GENERATING_DAG → VALIDATING → REPAIRING → SCHEDULING → AWAITING_CONFIRM → CONFIRMED`），避免 15~40s 慢 LLM I/O 拖垮 Servlet 主线程池。
 - **并发幂等防重与 SSE 断线重放**：接口支持 `Idempotency-Key` + 数据库唯一索引 + `DataIntegrityViolationException` 竞态兜底（已通过 **20 线程并发风暴实测：0 重复创建**）；`SseBroadcaster` 实现实时流式推送、三类回调防连接泄漏与断线重放，并显式配置 `X-Accel-Buffering: no`。
 - **双模分布式令牌桶限流（`RateLimiter` 策略模式）**：本地零依赖模式采用 Caffeine + `AtomicReference` CAS 无锁令牌桶（30 线程并发精准控突）；生产 `prod` Profile 切换 **`RedisLuaRateLimiter` + `lua/token_bucket.lua` 原子脚本**，多实例零超发。
-- **统一 LLM 网关治理（`LlmGateway`）**：兼容 DeepSeek / OpenAI / 通义千问 / Ollama，支持 `chat` 与 **`chatWithTools`（Function Calling）**；仅对 429/5xx/超时指数退避重试，内置三态熔断器、AES-256-GCM 服务端密钥加密落库及逐次 Token/延迟审计表。
-- **工程规范完备**：Spring `JdbcClient` + **Flyway SQL 迁移**、**SpringDoc OpenAPI / Swagger UI（`/swagger-ui.html`）**、**GitHub Actions CI（`.github/workflows/ci.yml`）** 与 **19 项 JUnit 5 单元/集成/并发压测套件**。
+- **统一 LLM 网关治理（`LlmGateway`）**：兼容 DeepSeek / OpenAI / 通义千问 / Ollama / **本地离线 `llama.cpp`（如 `http://127.0.0.1:8080/v1` Qwen3.6-35B 免 API Key 自动识别）**，支持 `chat` 与 **`chatWithTools`（Function Calling）**；仅对 429/5xx/超时指数退避重试，内置三态熔断器、AES-256-GCM 服务端密钥加密落库及逐次 Token/延迟审计表。
+- **工程规范完备**：Spring `JdbcClient` + **Flyway SQL 迁移**、**SpringDoc OpenAPI / Swagger UI（`/swagger-ui.html`）**、**GitHub Actions CI（`.github/workflows/ci.yml`）** 与 **22 项 JUnit 5 单元/集成/MCP/并发压测套件**。
 
-### 2. AI Agent 可靠性工程与评测闭环
+### 2. AI Agent 可靠性工程、MCP 总线与评测闭环
+- **Streamable HTTP MCP 2025-03-26 Server（`POST /api/mcp` · `McpController`）**：零额外 SDK 依赖实现标准 JSON-RPC 2.0 握手与 `Mcp-Session-Id` 会话管理（含跨站 Origin 防护与限流），向外暴露 4 个实时工具——`cogniatlas_list_plans`、`cogniatlas_hybrid_search`（直连 Okapi BM25 + Bigram + RRF 检索引擎）、`cogniatlas_get_due_nodes`（FSRS-4.5 到期/衰减雷达）与 `cogniatlas_get_node_detail`，可直接在 [RoundTable Studio](https://github.com/mo-candy/roundtable-studio) 中添加 `http://127.0.0.1:8180/api/mcp` 跨应用协同。
 - **真·Function Calling 费曼考官（`FeynmanTutorAgent`）**：多轮 ReAct 工具循环，考官可自主调用三大受控工具：
   - `lookup_source_chunk(query)` → 触发 `HybridRetriever` 核验原文依据；
   - `record_blind_spot(...)` → 发现概念混淆主动写入盲区雷达；

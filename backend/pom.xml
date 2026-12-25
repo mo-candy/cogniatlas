@@ -13,9 +13,9 @@
 
     <groupId>com.cogniatlas</groupId>
     <artifactId>cogniatlas-backend</artifactId>
-    <version>2.1.0</version>
+    <version>2.2.0</version>
     <name>CogniAtlas Meta-Learning Agent Backend</name>
-    <description>Java Spring Boot 3 + AI Agent Function Calling + Hybrid RAG + Redis Lua Rate Limiter + DAG/FSRS</description>
+    <description>Java Spring Boot 3 + AI Agent Function Calling + Hybrid RAG + MCP 2025-03-26 Server + Redis Lua Rate Limiter + DAG/FSRS</description>
 
     <properties>
         <java.version>21</java.version>

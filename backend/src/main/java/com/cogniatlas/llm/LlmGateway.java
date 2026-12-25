@@ -109,8 +109,21 @@ public class LlmGateway {
                 .filter(s -> !s.isBlank())
                 .orElse(defaultApiKey);
 
-        boolean configured = apiKey != null && !apiKey.isBlank();
-        return new RuntimeLlmSettings(normalizeBaseUrl(baseUrl), model.trim(), apiKey == null ? "" : apiKey.trim(), configured);
+        String normalized = normalizeBaseUrl(baseUrl);
+        boolean configured = (apiKey != null && !apiKey.isBlank()) || isLoopbackBaseUrl(normalized);
+        return new RuntimeLlmSettings(normalized, model.trim(), apiKey == null ? "" : apiKey.trim(), configured);
+    }
+
+    public static boolean isLoopbackBaseUrl(String url) {
+        if (url == null || url.isBlank()) return false;
+        try {
+            String host = URI.create(url.trim()).getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return "127.0.0.1".equals(lower) || "localhost".equals(lower) || "::1".equals(lower) || "[::1]".equals(lower);
+        } catch (Exception ex) {
+            return false;
+        }
     }
 
     public void saveSettings(String baseUrl, String model, String apiKeyOrBlank) {
@@ -177,11 +190,14 @@ public class LlmGateway {
                 }
 
                 String jsonBody = objectMapper.writeValueAsString(body);
-                HttpRequest request = HttpRequest.newBuilder()
+                HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                         .uri(URI.create(endpoint))
                         .timeout(Duration.ofMillis(timeoutMs))
-                        .header("Content-Type", "application/json")
-                        .header("Authorization", "Bearer " + cfg.apiKey())
+                        .header("Content-Type", "application/json");
+                if (cfg.apiKey() != null && !cfg.apiKey().isBlank()) {
+                    reqBuilder.header("Authorization", "Bearer " + cfg.apiKey());
+                }
+                HttpRequest request = reqBuilder
                         .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                         .build();
 
@@ -284,11 +300,14 @@ public class LlmGateway {
                 body.put("tool_choice", "auto");
             }
 
-            HttpRequest request = HttpRequest.newBuilder()
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(URI.create(endpoint))
                     .timeout(Duration.ofMillis(timeoutMs))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", "Bearer " + cfg.apiKey())
+                    .header("Content-Type", "application/json");
+            if (cfg.apiKey() != null && !cfg.apiKey().isBlank()) {
+                reqBuilder.header("Authorization", "Bearer " + cfg.apiKey());
+            }
+            HttpRequest request = reqBuilder
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
                     .build();
 
