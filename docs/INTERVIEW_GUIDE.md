@@ -1,6 +1,6 @@
-# CogniAtlas v2.0 · 实习简历话术与技术面试深挖手册
+# CogniAtlas v2.2 · 实习简历话术与技术面试深挖手册
 
-> 这份手册将本项目里**真实写出来的 Java 代码、Agent 机制和实测指标**，分别翻译为面向 **AI Agent 工程师 / Java 后端开发 / 全栈开发** 三个实习岗位的简历 STAR 表述，并整理了面试官最爱追问的 12 道深度问题。
+> 这份手册将本项目里**真实写出来的 Java 代码、Agent 机制、MCP 2025-03-26 总线和实测指标**，分别翻译为面向 **AI Agent 工程师 / Java 后端开发 / 全栈开发** 三个实习岗位的简历 STAR 表述，并整理了面试官最爱追问的 13 道深度问题。
 
 ---
 
@@ -16,8 +16,8 @@
 ### 版本 B：投递「Java 后端开发实习生」
 **项目名称**：CogniAtlas — 高可用 AI 学习编排与知识图谱后端服务（Java 21 + Spring Boot 3.5 + PostgreSQL/H2）
 - **高延迟异步任务治理与幂等设计**：针对耗时 15~40s 的 LLM 编排任务，通过自定义有界 `ThreadPoolTaskExecutor` 实现慢 IO 与 Servlet 主线程的舱壁隔离；设计数据库持久化任务状态机与 `Idempotency-Key` 唯一索引防重复提交，结合 `SseEmitter` 断线重放与生命周期回调防连接泄漏（Nginx 侧关闭 `proxy_buffering`）。
-- **并发限流、熔断降级与压测验证**：抽象 `RateLimiter` 策略接口，单机采用 Caffeine + `AtomicReference` CAS 无锁令牌桶，生产 Profile 落地 **Redis + `token_bucket.lua` 原子脚本分布式限流**；编写 20 线程并发幂等风暴与 30 线程令牌桶压测套件（`ConcurrencyAndResilienceTest`），配合 SpringDoc OpenAPI (`/swagger-ui.html`)、Flyway 迁移与 GitHub Actions CI，共 19 项自动化测试全绿保障核心不变量。
-- **图论与调度算法工程化落地**：在后端独立实现 Kahn 拓扑排序、三色 DFS 环检测与最小回边断环算法（`DagEngine`），以及 FSRS-4.5 幂律遗忘曲线调度引擎（`FsrsScheduler`），配套 15 项 JUnit 5 单元与 MockMvc 端到端集成测试保障核心不变量。
+- **并发限流、熔断降级与压测验证**：抽象 `RateLimiter` 策略接口，单机采用 Caffeine + `AtomicReference` CAS 无锁令牌桶，生产 Profile 落地 **Redis + `token_bucket.lua` 原子脚本分布式限流**；编写 20 线程并发幂等风暴与 30 线程令牌桶压测套件（`ConcurrencyAndResilienceTest`），并新增 Streamable HTTP **MCP 2025-03-26 Server**（`McpController` + `McpEndpointTest`），配合 SpringDoc OpenAPI (`/swagger-ui.html`)、Flyway 迁移与 GitHub Actions CI，共 **22 项自动化测试**全绿保障核心不变量。
+- **图论与调度算法工程化落地**：在后端独立实现 Kahn 拓扑排序、三色 DFS 环检测与最小回边断环算法（`DagEngine`），以及 FSRS-4.5 幂律遗忘曲线调度引擎（`FsrsScheduler`），配套 22 项 JUnit 5 单元、MockMvc、MCP 与并发压测套件保障核心不变量。
 
 ### 版本 C：投递「全栈开发实习生」
 **项目名称**：CogniAtlas — 交互式认知星图与 AI 费曼学习平台（React 18 + TypeScript + Spring Boot 3）
@@ -26,7 +26,7 @@
 
 ---
 
-## 二、面试官最高频追问 Top 12 与满分拆解
+## 二、面试官最高频追问 Top 13 与满分拆解
 
 ### 1. 「你为什么不直接同步调 DeepSeek 返回结果，非要搞异步线程池 + 状态机 + SSE？」
 - **对应代码**：`AsyncConfig.java`、`PlanningOrchestrator.java`、`SseBroadcaster.java`
@@ -89,3 +89,10 @@
   2. **多节点 SSE 路由**：引入 **Redis Pub/Sub** 解决负载均衡下“提交任务在节点 A、SSE 长连接落在节点 B”的跨机推送问题；
   3. **检索升级**：大文档场景引入 `pgvector` + BM25 混合检索（Hybrid Search + RRF）+ Reranker 精排，支撑百页级 PDF 教材入图；
   4. **可观测接入**：接入 OpenTelemetry + Prometheus + Grafana，追踪每个 Agent 阶段的 Trace Span 与模型费用告警。
+
+### 13. 「为什么要给 CogniAtlas 做 Streamable HTTP MCP 2025-03-26 Server？和 RoundTable Studio 怎么联动，做了哪些安全防线？」
+- **对应代码**：`McpController.java`、`McpEndpointTest.java`、`LlmGateway.java`
+- **答题骨架**：
+  1. **业务价值**：知识库和 FSRS 记忆状态不应该被锁死在单一网页里。暴露标准 `POST /api/mcp`（JSON-RPC 2.0：`initialize` / `tools/list` / `tools/call` + `Mcp-Session-Id`）后，任何支持 MCP 的桌面工作台或 IDE（如自研开源的 **RoundTable Studio**）都能零代码改造成本动态发现 4 个工具（`cogniatlas_list_plans`、`cogniatlas_hybrid_search`、`cogniatlas_get_due_nodes`、`cogniatlas_get_node_detail`）。
+  2. **跨应用实测闭环**：实机将 Electron/TypeScript 编写的 RoundTable Studio 直连 Java 21 Spring Boot `http://127.0.0.1:8180/api/mcp`，在 ReAct 循环中 `46ms` 完成 FSRS 到期节点查询、`31ms` 完成 Okapi BM25 + Bigram + RRF 检索并输出带精确 RRF/BM25 得分的复习提纲。
+  3. **安全防线**：① **Origin CSRF 防护**——校验 HTTP `Origin` 头，拒绝任何非回环源（如恶意网页 `https://evil.example`）的跨站调用（`403 Forbidden`）；② **令牌桶限流复用**——所有 MCP 调用走统一 `RateLimiter.tryConsume("mcp:" + remoteAddr)` 防高频刷爆检索；③ **回环免密本地 LLM**——`LlmGateway` 识别 `127.0.0.1`/`localhost`/`[::1]` 免 API Key 直连本地 `llama.cpp`（Qwen3.6），避免明文假 Key 污染审计。

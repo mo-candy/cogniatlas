@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, KeyRound, Plug, Shield, X } from 'lucide-react';
+import { CheckCircle2, Copy, KeyRound, Plug, Shield, X } from 'lucide-react';
 import { LlmSettingsView } from '../types';
 import { api, isBackendOnline } from '../api/client';
 
@@ -15,7 +15,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onClose,
   const [apiKey, setApiKey] = useState('');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [copiedMcp, setCopiedMcp] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const isLoopbackUrl = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(baseUrl.trim());
+  const mcpEndpoint = `${window.location.protocol === 'http:' ? window.location.origin : 'http://127.0.0.1:8180'}/api/mcp`;
+
+  const applyPreset = (url: string, mdl: string) => {
+    setBaseUrl(url);
+    setModel(mdl);
+    setNotice(null);
+  };
+
+  const handleCopyMcp = () => {
+    void navigator.clipboard?.writeText(mcpEndpoint);
+    setCopiedMcp(true);
+    window.setTimeout(() => setCopiedMcp(false), 1800);
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -71,6 +87,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onClose,
         </div>
 
         <form onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            <button type="button" className="btn btn-sm" onClick={() => applyPreset('https://api.deepseek.com/v1', 'deepseek-chat')}>
+              DeepSeek 官方
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => applyPreset('http://127.0.0.1:8080/v1', 'Qwen3.6-35B-A3B')}>
+              本地 llama.cpp（免 Key）
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => applyPreset('http://127.0.0.1:11434/v1', 'qwen2.5:14b')}>
+              本地 Ollama（免 Key）
+            </button>
+          </div>
           <div className="field">
             <label htmlFor="cfg-url">Base URL</label>
             <input id="cfg-url" className="input mono" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required />
@@ -82,6 +109,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onClose,
           <div className="field">
             <label htmlFor="cfg-key">
               API Key {settings.configured && <span className="badge badge-emerald" style={{ marginLeft: 6 }}>已配置 {settings.maskedApiKey}</span>}
+              {isLoopbackUrl && <span className="badge badge-emerald" style={{ marginLeft: 6 }}>回环地址可免填</span>}
             </label>
             <input
               id="cfg-key"
@@ -89,8 +117,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onClose,
               className="input mono"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder={settings.configured ? '留空表示沿用当前加密密钥' : '粘贴 sk-... 密钥'}
+              placeholder={isLoopbackUrl ? '本机 llama.cpp / Ollama 留空即可直连' : settings.configured ? '留空表示沿用当前加密密钥' : '粘贴 sk-... 密钥'}
             />
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '8px 10px', borderRadius: 9, background: 'rgba(168, 117, 255, 0.08)', border: '1px solid rgba(168, 117, 255, 0.28)', fontSize: 12, color: 'var(--text-secondary)' }}>
+            <div>
+              <strong style={{ color: 'var(--text-primary)' }}>MCP 2025-03-26 工具总线</strong>
+              <div className="mono" style={{ fontSize: 11, marginTop: 2 }}>POST {mcpEndpoint}</div>
+            </div>
+            <button type="button" className="btn btn-sm" onClick={handleCopyMcp}>
+              <Copy size={12} /> {copiedMcp ? '已复制' : '复制接入地址'}
+            </button>
           </div>
 
           <div style={{ display: 'flex', gap: 8, padding: '8px 10px', borderRadius: 9, background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.25)', fontSize: 12, color: 'var(--text-secondary)' }}>

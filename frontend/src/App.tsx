@@ -143,9 +143,9 @@ export const App: React.FC = () => {
           </div>
           <div>
             <div className="brand-title">
-              CogniAtlas <span className="brand-version">v2.1</span>
+              CogniAtlas <span className="brand-version">v2.2</span>
             </div>
-            <div className="brand-sub">Spring Boot 3 · Function Calling · Hybrid RAG · FSRS</div>
+            <div className="brand-sub">Spring Boot 3.5 · ReAct · Hybrid RAG · MCP 2025-03-26 · FSRS</div>
           </div>
         </div>
 
