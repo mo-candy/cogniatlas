@@ -14,6 +14,12 @@
 
 ![CogniAtlas v2.1 交互式认知星图实机截图](docs/screenshots/atlas-v2.1.png)
 
+### 跨应用实机联调：`CogniAtlas v2.2` (`/api/mcp`) ⇄ `RoundTable Studio v1.0`
+
+> 实机录制：启动本机 Spring Boot 3.5（`127.0.0.1:8180/api/mcp`）后，在开源桌面工作台 [**RoundTable Studio**](https://github.com/mo-candy/roundtable-studio) 右侧插件栏添加 `http://127.0.0.1:8180/api/mcp` 即可动态拉取 4 个 MCP 工具；席位在 ReAct 循环中先后调用 `cogniatlas_get_due_nodes`（46ms）与 `cogniatlas_hybrid_search`（31ms），现场检索 Okapi BM25 + Bigram + RRF 得分并输出可溯源的复习提纲。
+
+![CogniAtlas v2.2 MCP Server connected live in RoundTable Studio](docs/screenshots/mcp-roundtable-bridge.gif)
+
 ---
 
 ## 核心工程亮点（AI Agent × Java 后端 × 全栈）
@@ -107,7 +113,7 @@ docker compose up --build -d
 ## 测试与自动化 Eval 评测
 
 ```bash
-# 1. 运行全套 JUnit 5 单元 + Spring Boot MockMvc 集成测试（15/15）
+# 1. 运行全套 JUnit 5 单元 + Spring Boot MockMvc + MCP + 并发压测套件（22/22）
 mvn -f backend/pom.xml test
 
 # 2. 后端运行状态下，一键生成离线对抗压力 Eval 报告
